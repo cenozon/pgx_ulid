@@ -1,12 +1,6 @@
 use core::ffi::CStr;
 use inner_ulid::Ulid as InnerUlid;
-use pg_sys::Datum as SysDatum;
-use pgrx::callconv::{ArgAbi, BoxRet};
-use pgrx::datum::Datum;
-use pgrx::{
-    pg_shmem_init, pg_sys::Oid, prelude::*, rust_regtypein, PgLwLock, PgSharedMemoryInitialization,
-    StringInfo, Uuid,
-};
+use pgrx::{pg_shmem_init, prelude::*, PgLwLock, StringInfo, Uuid};
 use std::time::{Duration, SystemTime};
 
 ::pgrx::pg_module_magic!();
@@ -23,8 +17,56 @@ pub extern "C-unwind" fn _PG_init() {
     PostgresType, PostgresEq, PostgresHash, PostgresOrd, Debug, PartialEq, PartialOrd, Eq, Hash, Ord,
 )]
 #[inoutfuncs]
-#[bikeshed_postgres_type_manually_impl_from_into_datum]
+#[pg_binary_protocol]
 pub struct ulid(u128);
+
+// Custom serde implementation to serialize u128 as bytes (CBOR doesn't support u128)
+impl serde::Serialize for ulid {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_bytes(&self.0.to_ne_bytes())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ulid {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct BytesVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for BytesVisitor {
+            type Value = ulid;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a byte array of length 16")
+            }
+
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if v.len() != 16 {
+                    return Err(E::custom(format!("expected 16 bytes, got {}", v.len())));
+                }
+                let mut bytes = [0u8; 16];
+                bytes.copy_from_slice(v);
+                Ok(ulid(u128::from_ne_bytes(bytes)))
+            }
+
+            fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                self.visit_bytes(&v)
+            }
+        }
+
+        deserializer.deserialize_bytes(BytesVisitor)
+    }
+}
 
 impl InOutFuncs for ulid {
     #[inline]
@@ -49,48 +91,6 @@ impl InOutFuncs for ulid {
     #[inline]
     fn output(&self, buffer: &mut StringInfo) {
         buffer.push_str(&InnerUlid(self.0).to_string())
-    }
-}
-
-impl IntoDatum for ulid {
-    #[inline]
-    fn into_datum(self) -> Option<SysDatum> {
-        self.0.to_ne_bytes().into_datum()
-    }
-
-    #[inline]
-    fn type_oid() -> Oid {
-        rust_regtypein::<Self>()
-    }
-}
-
-impl FromDatum for ulid {
-    #[inline]
-    unsafe fn from_polymorphic_datum(datum: SysDatum, is_null: bool, typoid: Oid) -> Option<Self>
-    where
-        Self: Sized,
-    {
-        let bytes: &[u8] = FromDatum::from_polymorphic_datum(datum, is_null, typoid)?;
-
-        let mut len_bytes = [0u8; 16];
-        len_bytes.copy_from_slice(bytes);
-
-        Some(ulid(u128::from_ne_bytes(len_bytes)))
-    }
-}
-
-unsafe impl<'fcx> ArgAbi<'fcx> for ulid
-where
-    Self: 'fcx,
-{
-    unsafe fn unbox_arg_unchecked(arg: ::pgrx::callconv::Arg<'_, 'fcx>) -> Self {
-        unsafe { arg.unbox_arg_using_from_datum().unwrap() }
-    }
-}
-
-unsafe impl BoxRet for ulid {
-    unsafe fn box_into<'fcx>(self, fcinfo: &mut pgrx::callconv::FcInfo<'fcx>) -> Datum<'fcx> {
-        unsafe { fcinfo.return_raw_datum(self.into_datum().unwrap()) }
     }
 }
 
@@ -336,6 +336,90 @@ mod tests {
             JOIN foo ON bar.id = foo.id;",
         )
         .unwrap();
+    }
+
+    #[pg_test]
+    fn test_binary_protocol_roundtrip() {
+        // This test simulates the binary protocol scenario from the issue
+        // where sqlx fetches ULIDs from a table and converts them to strings
+        Spi::run(
+            "CREATE TABLE sources (
+                source_id ulid PRIMARY KEY,
+                name TEXT
+            );",
+        )
+        .unwrap();
+
+        // Insert a known ULID value
+        Spi::run(&format!(
+            "INSERT INTO sources (source_id, name) VALUES ('{TEXT}'::ulid, 'test');"
+        ))
+        .unwrap();
+
+        // Fetch the ULID back and convert to string (simulates binary protocol retrieval)
+        let result = Spi::get_one::<String>("SELECT source_id::text FROM sources;")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(result, TEXT);
+
+        // Also test fetching as ulid type directly
+        let ulid_result = Spi::get_one::<ulid>("SELECT source_id FROM sources;")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(ulid_result, ulid(INT));
+    }
+
+    #[pg_test]
+    fn test_binary_protocol_multiple_rows() {
+        // Test fetching multiple ULIDs (common in real-world scenarios)
+        Spi::run(
+            "CREATE TABLE test_table (
+                id ulid,
+                value INT
+            );",
+        )
+        .unwrap();
+
+        // Insert multiple rows with known ULIDs
+        Spi::run(&format!(
+            "INSERT INTO test_table (id, value) VALUES
+                ('{TEXT}'::ulid, 1),
+                (gen_ulid(), 2),
+                (gen_ulid(), 3);"
+        ))
+        .unwrap();
+
+        // Fetch count
+        let count = Spi::get_one::<i64>("SELECT COUNT(*) FROM test_table")
+            .unwrap()
+            .unwrap();
+        assert_eq!(count, 3);
+
+        // Verify we can fetch the first ULID as a string (simulates binary protocol)
+        let first_id = Spi::get_one::<String>("SELECT id::text FROM test_table WHERE value = 1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_id, TEXT);
+        assert_eq!(first_id.len(), 26);
+
+        // Verify we can fetch all ULIDs as ulid type
+        let all_ids = Spi::connect(|client| {
+            let mut ids = Vec::new();
+            client
+                .select("SELECT id FROM test_table ORDER BY value", None, &[])?
+                .for_each(|row| {
+                    if let Ok(Some(id)) = row["id"].value::<ulid>() {
+                        ids.push(id);
+                    }
+                });
+            Ok::<_, pgrx::spi::Error>(ids)
+        })
+        .unwrap();
+
+        assert_eq!(all_ids.len(), 3);
+        assert_eq!(all_ids[0], ulid(INT));
     }
 }
 
